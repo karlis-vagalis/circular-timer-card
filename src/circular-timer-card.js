@@ -16,6 +16,9 @@ class CircularTimerCard extends LitElement {
 		).getPropertyValue("--primary-color");
 		this._gradientColors = [this._defaultTimerFill, this._defaultTimerFill];
 		this._defaultTimerEmptyFill = "#fdfdfd00";
+		this._rotation = "clockwise";
+		this._frozenRemSec = null;
+		this._sawActive = false;
 		this._secondaryInfoSize;
 		this._layout = "circle";
 
@@ -117,6 +120,13 @@ class CircularTimerCard extends LitElement {
 			this._defaultTimerEmptyFill = config.empty_bar_color;
 		}
 
+		if (config.rotation === "clockwise" || config.rotation === "anticlockwise") {
+			this._rotation = config.rotation;
+		}
+
+		this._frozenRemSec = null;
+		this._sawActive = false;
+		
 		if (config.secondary_info_size) {
 			this._secondaryInfoSize = config.secondary_info_size;
 		} else {
@@ -210,6 +220,7 @@ class CircularTimerCard extends LitElement {
 		var d_sec = +a[0] * 60 * 60 + +a[1] * 60 + +a[2];
 		var rem_sec;
 		if (this._stateObj.state == "active") {
+			this._sawActive = true;
 			if (this._direction == "countup") {
 				rem_sec =
 					d_sec -
@@ -220,21 +231,64 @@ class CircularTimerCard extends LitElement {
 					(Date.parse(this._stateObj.attributes.finishes_at) - new Date()) /
 					1000;
 			}
+			// Keep mirroring the locally computed value so a subsequent pause
+			// can reuse the exact same time source instead of switching to
+			// HA's server-computed "remaining" attribute (which can differ
+			// slightly due to client/server clock drift and cause a visible
+			// jump in the displayed countdown).
+			this._frozenRemSec = rem_sec;
 		} else {
 			if (this._stateObj.state == "paused") {
-				var a1 = this._stateObj.attributes.remaining.split(":");
-				if (this._direction == "countup") {
-					rem_sec = d_sec - (+a1[0] * 60 * 60 + +a1[1] * 60 + +a1[2]);
+				if (this._frozenRemSec !== null) {
+					rem_sec = this._frozenRemSec;
 				} else {
-					rem_sec = +a1[0] * 60 * 60 + +a1[1] * 60 + +a1[2];
+					// Fallback: the card was (re)loaded while the timer was
+					// already paused, so there is no locally computed value
+					// to reuse yet.
+					var a1 = this._stateObj.attributes.remaining.split(":");
+					if (this._direction == "countup") {
+						rem_sec = d_sec - (+a1[0] * 60 * 60 + +a1[1] * 60 + +a1[2]);
+					} else {
+						rem_sec = +a1[0] * 60 * 60 + +a1[1] * 60 + +a1[2];
+					}
 				}
 			} else {
-				rem_sec = d_sec;
+				// Idle: if the timer has already run and finished/been
+				// cancelled, show 00:00:00 instead of jumping back to the
+				// full configured duration. A freshly configured card whose
+				// timer was never started still shows the full duration as
+				// a "ready" state.
+				rem_sec = this._sawActive ? 0 : d_sec;
+				this._frozenRemSec = null;
 			}
 		}
+		// Guard against a small negative value in the brief window right
+		// after finishes_at has passed but before HA has updated the state
+		// to idle, which would otherwise render as "-1:-1:-1".
+		rem_sec = Math.max(0, rem_sec);
 		var proc = rem_sec / d_sec;
 
-		var limitBin = Math.floor(this._bins * proc);
+		// A segment should stay fully visible for its whole time slice and
+		// only disappear once that slice has completely elapsed. Using
+		// Math.floor() directly on the continuous proc value here would
+		// remove a segment right at the start of its slice (e.g. after
+		// only ~1 second of a 3-second slice with a 60-bin/180-second
+		// timer), which looks wrong especially for the very last segment
+		// before the timer reaches zero.
+		//
+		// However, the text display (_getTimeString) always rounds down
+		// to whole seconds, while rem_sec itself is continuous (updated
+		// roughly twice a second, including fractions of a second). Using
+		// the raw continuous rem_sec here would keep the last segment(s)
+		// lit for up to another full second *after* the text already
+		// shows 00:00:00 - barely noticeable on a multi-minute timer, but
+		// clearly visible on a short (e.g. 60 second or less) one.
+		// Flooring rem_sec to whole seconds first keeps segments in sync
+		// with exactly the same value the text is already showing.
+		var limitBin = Math.min(
+			this._bins,
+			Math.ceil((this._bins * Math.floor(rem_sec)) / d_sec),
+		);
 		var colorData = this._generateArcColorData(limitBin);
 		var textColor = this._getTextColor(proc);
 
@@ -361,8 +415,12 @@ class CircularTimerCard extends LitElement {
 	_generateArcColorData(limitBin) {
 		var data = [];
 		for (var i = 0; i < this._bins; i++) {
+			var filled =
+				this._rotation === "clockwise"
+					? i >= this._bins - limitBin
+					: i < limitBin;
 			var color;
-			if (i < limitBin) {
+			if (filled) {
 				color = this._colorScale(i / (this._bins - 1));
 			} else {
 				color = this._defaultTimerEmptyFill;
@@ -405,9 +463,10 @@ class CircularTimerCard extends LitElement {
 
 	_cancel_func() {
 		const stateObj = this.hass.states[this._config.entity];
-		this.hass.callService("timer", "cancel", {
-			entity_id: this._config.entity,
-		});
+		if (stateObj.state !== "idle") {
+			this.hass.callService("timer", "cancel", { entity_id: this._config.entity });
+		}
+		this._sawActive = false;
 	}
 
 	_moreInfo_func() {
